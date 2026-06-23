@@ -55,7 +55,7 @@ fi
 section_bashrc() {
     echo ""
     echo "=== [1/11] Limiting bash history ==="
-    confirm "Limit bash history to 0 across all users?" || return
+    confirm "Limit bash history to 0 across all users?" || return 0
 
     find / \( -path /proc -o -path /sys -o -path /dev -o -path /run \) -prune \
         -o -name ".bashrc" -print 2>/dev/null | while read -r file; do
@@ -70,13 +70,15 @@ section_bashrc() {
         done
     done
 
-    confirm "Clear shell history for root and all users?" || { skip_return && return; }
-    HISTFILE=${HISTFILE:-/root/.bash_history} history -c && history -w 2>/dev/null || true
-    while IFS=: read -r user _ uid _ _ homedir _; do
-        [ "$uid" -ge 1000 ] || continue
-        [ -d "$homedir" ] || continue
-        sudo -u "$user" bash -c "history -c && history -w" 2>/dev/null || true
-    done < /etc/passwd
+    if confirm "Clear shell history for root and all users?"; then
+        HISTFILE=${HISTFILE:-/root/.bash_history} history -c && history -w 2>/dev/null || true
+        while IFS=: read -r user _ uid _ _ homedir _; do
+            [ "$uid" -ge 1000 ] || continue
+            [ -d "$homedir" ] || continue
+            sudo -u "$user" bash -c "history -c && history -w" 2>/dev/null || true
+        done < /etc/passwd
+    fi
+    $SKIP_SECTION && return
 
     echo "  Done."
 }
@@ -88,7 +90,7 @@ section_bashrc() {
 section_boot() {
     echo ""
     echo "=== [2/11] Hardening boot parameters ==="
-    confirm "Harden GRUB/systemd-boot kernel parameters?" || return
+    confirm "Harden GRUB/systemd-boot kernel parameters?" || return 0
 
     if [ -d /sys/firmware/efi ]; then
         BOOTLOADER="EFI"
@@ -100,36 +102,40 @@ section_boot() {
     KERNEL_PARAMS="kvm.enable_virt_at_load=N kvm.enable_virt=0 kvm_amd.enable=0 kvm_intel.enable=0 vga=normal nomodeset modprobe.blacklist=kvm,kvm_intel,kvm_amd,vboxdrv,vmmon,veth,bridge,dccp,sctp"
 
     if [ -f /etc/default/grub ]; then
-        confirm "  Edit /etc/default/grub?" || { skip_return && return; }
-        cp /etc/default/grub /etc/default/grub.backup
-        echo "  Backed up /etc/default/grub"
-        if grep -q "^GRUB_CMDLINE_LINUX=" /etc/default/grub; then
-            if ! grep -q "kvm.enable_virt" /etc/default/grub; then
-                sed -i "s|^GRUB_CMDLINE_LINUX=\"|GRUB_CMDLINE_LINUX=\"$KERNEL_PARAMS |" /etc/default/grub
+        if confirm "  Edit /etc/default/grub?"; then
+            cp /etc/default/grub /etc/default/grub.backup
+            echo "  Backed up /etc/default/grub"
+            if grep -q "^GRUB_CMDLINE_LINUX=" /etc/default/grub; then
+                if ! grep -q "kvm.enable_virt" /etc/default/grub; then
+                    sed -i "s|^GRUB_CMDLINE_LINUX=\"|GRUB_CMDLINE_LINUX=\"$KERNEL_PARAMS |" /etc/default/grub
+                else
+                    echo "  Already patched, skipping."
+                fi
             else
-                echo "  Already patched, skipping."
+                echo "GRUB_CMDLINE_LINUX=\"$KERNEL_PARAMS\"" >> /etc/default/grub
             fi
-        else
-            echo "GRUB_CMDLINE_LINUX=\"$KERNEL_PARAMS\"" >> /etc/default/grub
         fi
+        $SKIP_SECTION && return
 
-        confirm "  Rebuild GRUB config?" || { skip_return && return; }
-        if [ "$BOOTLOADER" = "EFI" ]; then
-            local efi_cfg
-            efi_cfg=$(find /boot/efi/EFI -name "grub.cfg" 2>/dev/null | head -n1 || true)
-            if [ -n "$efi_cfg" ]; then
-                grub2-mkconfig -o "$efi_cfg" 2>/dev/null ||
-                grub-mkconfig  -o "$efi_cfg" 2>/dev/null ||
-                update-grub 2>/dev/null || true
+        if confirm "  Rebuild GRUB config?"; then
+            if [ "$BOOTLOADER" = "EFI" ]; then
+                local efi_cfg
+                efi_cfg=$(find /boot/efi/EFI -name "grub.cfg" 2>/dev/null | head -n1 || true)
+                if [ -n "$efi_cfg" ]; then
+                    grub2-mkconfig -o "$efi_cfg" 2>/dev/null ||
+                    grub-mkconfig  -o "$efi_cfg" 2>/dev/null ||
+                    update-grub 2>/dev/null || true
+                else
+                    update-grub 2>/dev/null || true
+                fi
             else
+                grub2-mkconfig -o /boot/grub2/grub.cfg 2>/dev/null ||
+                grub-mkconfig  -o /boot/grub/grub.cfg  2>/dev/null ||
                 update-grub 2>/dev/null || true
             fi
-        else
-            grub2-mkconfig -o /boot/grub2/grub.cfg 2>/dev/null ||
-            grub-mkconfig  -o /boot/grub/grub.cfg  2>/dev/null ||
-            update-grub 2>/dev/null || true
+            echo "  Updated GRUB configuration"
         fi
-        echo "  Updated GRUB configuration"
+        $SKIP_SECTION && return
     fi
 
     if [ -d /boot/loader/entries ]; then
@@ -158,7 +164,7 @@ section_boot() {
 section_daemon() {
     echo ""
     echo "=== [3/11] Creating module disable daemon ==="
-    confirm "Create systemd service to disable unwanted modules at boot?" || return
+    confirm "Create systemd service to disable unwanted modules at boot?" || return 0
 
     cat > /etc/systemd/system/disable-unwanted-modules.service << 'EOF'
 [Unit]
@@ -216,19 +222,21 @@ section_fstab() {
     confirm "Remount /dev/shm with hardening?" || { skip_return && return; } && mount -o remount,noexec,nosuid,nodev /dev/shm 2>/dev/null || true
     confirm "Remount /proc with hidepid?" || { skip_return && return; } && mount -o remount,hidepid=2,gid=proc /proc 2>/dev/null || true
 
-    confirm "Make hardened mounts persistent in /etc/fstab?" || { skip_return && return; }
-    if ! grep -q "# Hardened mounts" /etc/fstab 2>/dev/null; then
-        cat >> /etc/fstab << 'EOF'
+    if confirm "Make hardened mounts persistent in /etc/fstab?"; then
+        if ! grep -q "# Hardened mounts" /etc/fstab 2>/dev/null; then
+            cat >> /etc/fstab << 'EOF'
 
 # Hardened mounts
 tmpfs     /tmp      tmpfs  defaults,noexec,nosuid,nodev,size=2G  0 0
 tmpfs     /dev/shm  tmpfs  defaults,noexec,nosuid,nodev          0 0
 proc      /proc     proc   defaults,hidepid=2,gid=proc           0 0
 EOF
-        echo "  Updated /etc/fstab with hardened mount options."
-    else
-        echo "  Hardened mounts already in fstab."
+            echo "  Updated /etc/fstab with hardened mount options."
+        else
+            echo "  Hardened mounts already in fstab."
+        fi
     fi
+    $SKIP_SECTION && return
 
     echo "  Done."
 }
@@ -248,13 +256,15 @@ section_modules() {
         videobuf2_v4l2 videobuf2_common videodev uvc mc
     )
 
-    confirm "Unload and delete kernel modules?" || { skip_return && return; } && \
-    for mod in "${MODULES[@]}"; do
-        confirm "  Delete module: $mod?" || { skip_return && return; continue; }
-        rmmod -f "$mod" 2>/dev/null || true
-        find /lib/modules/ -name "${mod}.ko*" -type f -delete
-        echo "  Removed $mod"
-    done
+    if confirm "Unload and delete kernel modules?"; then
+        for mod in "${MODULES[@]}"; do
+            confirm "  Delete module: $mod?" || { skip_return && return; continue; }
+            rmmod -f "$mod" 2>/dev/null || true
+            find /lib/modules/ -name "${mod}.ko*" -type f -delete
+            echo "  Removed $mod"
+        done
+    fi
+    $SKIP_SECTION && return
 
     for kver in /lib/modules/*/; do
         kver="${kver%/}"
@@ -263,8 +273,8 @@ section_modules() {
         depmod "$kver" 2>/dev/null || true
     done
 
-    confirm "Create module blacklist at /etc/modprobe.d/99-block-unwanted.conf?" || { skip_return && return; }
-    cat > /etc/modprobe.d/99-block-unwanted.conf << 'EOF'
+    if confirm "Create module blacklist at /etc/modprobe.d/99-block-unwanted.conf?"; then
+        cat > /etc/modprobe.d/99-block-unwanted.conf << 'EOF'
 blacklist kvm
 blacklist kvm_intel
 blacklist kvm_amd
@@ -317,10 +327,14 @@ install sctp /bin/false
 install rds /bin/false
 install tipc /bin/false
 EOF
-    echo "  Created /etc/modprobe.d/99-block-unwanted.conf"
+        echo "  Created /etc/modprobe.d/99-block-unwanted.conf"
+    fi
+    $SKIP_SECTION && return
 
-    confirm "Update initramfs?" || { skip_return && return; } && \
+    if confirm "Update initramfs?"; then
         update-initramfs -u 2>/dev/null || dracut -f 2>/dev/null || mkinitcpio -P 2>/dev/null || true
+    fi
+    $SKIP_SECTION && return
 
     echo "  Done."
 }
@@ -470,7 +484,10 @@ section_packages() {
     done
 
     if [ -n "${PKG_AUTOREMOVE:-}" ]; then
-        confirm "  Run autoremove/cleanup?" || { skip_return && return; } && $PKG_AUTOREMOVE
+        if confirm "  Run autoremove/cleanup?"; then
+            $PKG_AUTOREMOVE || true
+        fi
+        $SKIP_SECTION && return
     fi
 
     [ ${#failed[@]} -gt 0 ] && echo "  Skipped (not installed): ${failed[*]}"
@@ -486,9 +503,9 @@ section_pam() {
     echo "=== [7/11] Hardening PAM, limits, and SSH ==="
 
     LIMITS_CONF="/etc/security/limits.conf"
-    confirm "Set hard resource limits in $LIMITS_CONF?" || { skip_return && return; }
-    if ! grep -q "# Hard limits for all users" "$LIMITS_CONF" 2>/dev/null; then
-        cat >> "$LIMITS_CONF" << 'EOF'
+    if confirm "Set hard resource limits in $LIMITS_CONF?"; then
+        if ! grep -q "# Hard limits for all users" "$LIMITS_CONF" 2>/dev/null; then
+            cat >> "$LIMITS_CONF" << 'EOF'
 
 # Hard limits for all users
 * hard nproc 200
@@ -503,23 +520,27 @@ section_pam() {
 root hard nproc 500
 root soft nproc 250
 EOF
-        echo "  Updated $LIMITS_CONF"
-    else
-        echo "  Limits already configured."
+            echo "  Updated $LIMITS_CONF"
+        else
+            echo "  Limits already configured."
+        fi
     fi
+    $SKIP_SECTION && return
 
     PAM_AUTH="/etc/pam.d/common-auth"
     if [ -f "$PAM_AUTH" ]; then
-        confirm "Add faillock (account lockout) to $PAM_AUTH?" || { skip_return && return; }
-        if ! grep -q "pam_faillock.so" "$PAM_AUTH"; then
-            cat >> "$PAM_AUTH" << 'EOF'
+        if confirm "Add faillock (account lockout) to $PAM_AUTH?"; then
+            if ! grep -q "pam_faillock.so" "$PAM_AUTH"; then
+                cat >> "$PAM_AUTH" << 'EOF'
 auth required pam_faillock.so preauth silent audit deny=5 unlock_time=900
 auth required pam_faillock.so authfail audit deny=5 unlock_time=900
 EOF
-            echo "  Added faillock to $PAM_AUTH"
-        else
-            echo "  faillock already present."
+                echo "  Added faillock to $PAM_AUTH"
+            else
+                echo "  faillock already present."
+            fi
         fi
+        $SKIP_SECTION && return
     fi
 
     for f in /etc/pam.d/common-auth /etc/pam.d/system-auth; do
@@ -529,8 +550,8 @@ EOF
         echo "  Removed nullok from $f"
     done
 
-    confirm "Harden SSH client config?" || { skip_return && return; }
-    cat > /etc/ssh/ssh_config << 'EOF'
+    if confirm "Harden SSH client config?"; then
+        cat > /etc/ssh/ssh_config << 'EOF'
 Host *
     Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
     MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
@@ -547,11 +568,13 @@ Host *
     VerifyHostKeyDNS yes
     CheckHostIP yes
 EOF
-    echo "  Updated /etc/ssh/ssh_config"
+        echo "  Updated /etc/ssh/ssh_config"
+    fi
+    $SKIP_SECTION && return
 
     if systemctl is-active --quiet sshd 2>/dev/null; then
-        confirm "Harden SSH server config?" || { skip_return && return; }
-        cat > /etc/ssh/sshd_config << 'EOF'
+        if confirm "Harden SSH server config?"; then
+            cat > /etc/ssh/sshd_config << 'EOF'
 ListenAddress 127.0.0.1
 Protocol 2
 HostKey /etc/ssh/ssh_host_ed25519_key
@@ -574,8 +597,10 @@ Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
 KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
 EOF
-        echo "  Updated /etc/ssh/sshd_config"
-        systemctl reload sshd 2>/dev/null || true
+            echo "  Updated /etc/ssh/sshd_config"
+            systemctl reload sshd 2>/dev/null || true
+        fi
+        $SKIP_SECTION && return
     fi
 
     echo "  Done."
@@ -605,13 +630,15 @@ section_perms() {
         /usr/bin/mtr
     )
 
-    confirm "Remove SUID/SGID from risky binaries?" || { skip_return && return; } && \
-    for bin in "${SUID_REMOVE[@]}"; do
-        [ -f "$bin" ] || continue
-        confirm "  Remove SUID from $bin?" || { skip_return && return; continue; }
-        chmod -s "$bin"
-        echo "  Removed SUID/SGID from: $bin"
-    done
+    if confirm "Remove SUID/SGID from risky binaries?"; then
+        for bin in "${SUID_REMOVE[@]}"; do
+            [ -f "$bin" ] || continue
+            confirm "  Remove SUID from $bin?" || { skip_return && return; continue; }
+            chmod -s "$bin"
+            echo "  Removed SUID/SGID from: $bin"
+        done
+    fi
+    $SKIP_SECTION && return
 
     declare -A FILE_PERMS=(
         ["/root"]="700"
@@ -630,12 +657,14 @@ section_perms() {
         ["/etc/group"]="644"
     )
 
-    confirm "Harden sensitive file/directory permissions?" || { skip_return && return; } && \
-    for path in "${!FILE_PERMS[@]}"; do
-        [ -e "$path" ] || continue
-        chmod "${FILE_PERMS[$path]}" "$path"
-        echo "  Set $path to ${FILE_PERMS[$path]}"
-    done
+    if confirm "Harden sensitive file/directory permissions?"; then
+        for path in "${!FILE_PERMS[@]}"; do
+            [ -e "$path" ] || continue
+            chmod "${FILE_PERMS[$path]}" "$path"
+            echo "  Set $path to ${FILE_PERMS[$path]}"
+        done
+    fi
+    $SKIP_SECTION && return
 
     for f in /etc/ssh/sshd_config /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
         [ -f "$f" ] || continue
@@ -659,7 +688,7 @@ section_perms() {
 section_sysctl() {
     echo ""
     echo "=== [9/11] Applying sysctl hardening ==="
-    confirm "Apply kernel sysctl hardening?" || return
+    confirm "Apply kernel sysctl hardening?" || return 0
 
     SYSCTL_FILE="/etc/sysctl.d/99-hardened.conf"
 
@@ -761,7 +790,10 @@ EOF
 
     echo "  Interface-specific rules written."
 
-    confirm "Apply sysctl rules now?" || { skip_return && return; } && sysctl --system 2>/dev/null || true
+    if confirm "Apply sysctl rules now?"; then
+        sysctl --system 2>/dev/null || true
+    fi
+    $SKIP_SECTION && return
 
     echo "  Done."
 }
@@ -781,7 +813,7 @@ section_systemd() {
         libvirtd virtlogd virtlockd docker containerd lxd lxcfs
     )
 
-    confirm "Stop, disable, and mask unwanted services?" || return
+    confirm "Stop, disable, and mask unwanted services?" || return 0
     for svc in "${SERVICES[@]}"; do
         if systemctl list-unit-files --no-pager "${svc}.service" 2>/dev/null | grep -q "${svc}.service"; then
             confirm "  Mask $svc?" || { skip_return && return; continue; }
@@ -803,8 +835,8 @@ section_udev() {
     echo ""
     echo "=== [11/11] Creating udev rules ==="
 
-    confirm "Create udev rules to block virtualization modules?" || { skip_return && return; }
-    cat > /etc/udev/rules.d/99-block-virtualization.rules << 'EOF'
+    if confirm "Create udev rules to block virtualization modules?"; then
+        cat > /etc/udev/rules.d/99-block-virtualization.rules << 'EOF'
 SUBSYSTEM=="module", DEVPATH=="/module/kvm", ACTION=="add", ATTR{parameters/disable}=="N", RUN+="/bin/sh -c 'echo 1 > /sys/module/kvm/parameters/disable'"
 SUBSYSTEM=="module", DEVPATH=="/module/kvm_intel", ACTION=="add", RUN+="/bin/sh -c 'echo 1 > /sys/module/kvm_intel/parameters/disable'"
 SUBSYSTEM=="module", DEVPATH=="/module/kvm_amd", ACTION=="add", RUN+="/bin/sh -c 'echo 1 > /sys/module/kvm_amd/parameters/disable'"
@@ -818,10 +850,12 @@ SUBSYSTEM=="module", DEVPATH=="/module/vboxnetadp", OPTIONS="ignore_device"
 SUBSYSTEM=="module", DEVPATH=="/module/vboxpci", OPTIONS="ignore_device"
 SUBSYSTEM=="module", DEVPATH=="/module/xen*", OPTIONS="ignore_device"
 EOF
-    echo "  Created 99-block-virtualization.rules"
+        echo "  Created 99-block-virtualization.rules"
+    fi
+    $SKIP_SECTION && return
 
-    confirm "Create udev rules to block virtual network interfaces?" || { skip_return && return; }
-    cat > /etc/udev/rules.d/99-block-networking.rules << 'EOF'
+    if confirm "Create udev rules to block virtual network interfaces?"; then
+        cat > /etc/udev/rules.d/99-block-networking.rules << 'EOF'
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="veth*",    OPTIONS="ignore_device"
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="docker*",  OPTIONS="ignore_device"
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="lxcbr*",   OPTIONS="ignore_device"
@@ -834,10 +868,15 @@ ACTION=="add", SUBSYSTEM=="net", KERNEL=="bond*",    OPTIONS="ignore_device"
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="team*",    OPTIONS="ignore_device"
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="br-*",     OPTIONS="ignore_device"
 EOF
-    echo "  Created 99-block-networking.rules"
+        echo "  Created 99-block-networking.rules"
+    fi
+    $SKIP_SECTION && return
 
     if command -v udevadm &>/dev/null; then
-        confirm "Reload udev rules?" || { skip_return && return; } && udevadm control --reload-rules && udevadm trigger
+        if confirm "Reload udev rules?"; then
+            udevadm control --reload-rules && udevadm trigger || true
+        fi
+        $SKIP_SECTION && return
     fi
 
     echo "  Done."
